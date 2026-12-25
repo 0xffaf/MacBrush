@@ -1,0 +1,32 @@
+# Build artifacts
+.build/
+dist/
+build/
+DerivedData/
+*.app
+*.dmg
+*.zip
+
+# SwiftPM & Xcode
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+
+# Signing & secrets (never commit!)
+*.p12
+*.pfx
+*.cer
+*.crt
+*.key
+*.pem
+*.mobileprovision
+.env
+.env.*
+
+# macOS & editor files
+.DS_Store
+*.log
+*.swp
+*~
+AI_HANDOFF_PROMPT.md
