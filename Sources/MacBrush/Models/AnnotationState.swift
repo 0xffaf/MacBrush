@@ -2,14 +2,38 @@ import Combine
 import Foundation
 
 enum ToolbarDrawer: Equatable {
+    case group(ToolGroup)
     case moreTools
     case colorAndWidth
 }
 
 @MainActor
 final class AnnotationState: ObservableObject {
-    @Published var activeTool: DrawingTool = .pen
-    @Published var activeColor: BrushColor = BrushColor.presets[0]
+    private static let toolColorsDefaultsKey = "MacBrush.toolColors.v1"
+    private static let lastGroupToolsDefaultsKey = "MacBrush.lastGroupTools.v1"
+
+    @Published var activeTool: DrawingTool = .pen {
+        didSet {
+            if let group = activeTool.group, lastToolByGroup[group] != activeTool {
+                lastToolByGroup[group] = activeTool
+            }
+        }
+    }
+    @Published var lastToolByGroup: [ToolGroup: DrawingTool] = AnnotationState.loadInitialGroupTools() {
+        didSet {
+            saveGroupTools()
+        }
+    }
+    @Published var toolColors: [DrawingTool: BrushColor] = AnnotationState.loadInitialToolColors() {
+        didSet {
+            saveToolColors()
+        }
+    }
+
+    var activeColor: BrushColor {
+        get { toolColors[activeTool] ?? BrushColor.presets[0] }
+        set { toolColors[activeTool] = newValue }
+    }
     @Published var lineWidth: CGFloat = 4.0 {
         didSet {
             let clamped = min(24.0, max(1.5, lineWidth))
@@ -34,8 +58,8 @@ final class AnnotationState: ObservableObject {
     }
     @Published var isCursorHaloEnabled: Bool = false
     @Published var boardMode: BoardMode = .transparent
-    @Published var nextStepNumber: Int = 1
     @Published var showToolbar: Bool = true
+    @Published var isToolbarCollapsed: Bool = false
     @Published var showShortcutsHUD: Bool = false
     @Published var activeDrawer: ToolbarDrawer? = nil
     @Published var statusToast: String? = nil
@@ -60,23 +84,126 @@ final class AnnotationState: ObservableObject {
     var onBoardModeChanged: ((BoardMode) -> Void)?
     var onOverlayNeedsRefresh: (() -> Void)?
     var onToolbarVisibilityChanged: ((Bool) -> Void)?
+    var onToolbarCollapsedChanged: ((Bool) -> Void)?
     var onShortcutsHUDChanged: ((Bool) -> Void)?
     var onCursorTrackingChanged: (() -> Void)?
     var onDrawerChanged: ((ToolbarDrawer?) -> Void)?
     var onToastChanged: ((String?) -> Void)?
     var onQuit: (() -> Void)?
 
+    private static func defaultGroupTools() -> [ToolGroup: DrawingTool] {
+        [
+            .stroke: .pen,
+            .shape: .arrow,
+            .annotation: .text,
+            .erase: .eraser
+        ]
+    }
+
+    private static func loadInitialGroupTools() -> [ToolGroup: DrawingTool] {
+        var result = defaultGroupTools()
+        guard let stored = UserDefaults.standard.dictionary(forKey: lastGroupToolsDefaultsKey) as? [String: String] else {
+            return result
+        }
+        for (rawGroup, rawTool) in stored {
+            guard let group = ToolGroup(rawValue: rawGroup),
+                  let tool = DrawingTool(rawValue: rawTool),
+                  group.tools.contains(tool) else {
+                continue
+            }
+            result[group] = tool
+        }
+        return result
+    }
+
+    private func saveGroupTools() {
+        var dict: [String: String] = [:]
+        for (group, tool) in lastToolByGroup {
+            dict[group.rawValue] = tool.rawValue
+        }
+        UserDefaults.standard.set(dict, forKey: Self.lastGroupToolsDefaultsKey)
+    }
+
+    func tool(for group: ToolGroup) -> DrawingTool {
+        lastToolByGroup[group] ?? group.defaultTool
+    }
+
+    func activateTool(_ tool: DrawingTool, enterDrawingMode: Bool = true) {
+        activeTool = tool
+        if let group = tool.group {
+            lastToolByGroup[group] = tool
+        }
+        if enterDrawingMode && !isDrawingMode {
+            setDrawingMode(true)
+        }
+    }
+
+    func handleGroupLeftClick(_ group: ToolGroup) {
+        let isGroupActive = isDrawingMode && (activeTool.group == group)
+        if isGroupActive {
+            toggleDrawer(.group(group))
+        } else {
+            closeDrawer()
+            activateTool(tool(for: group), enterDrawingMode: true)
+        }
+    }
+
+    func handleGroupRightClick(_ group: ToolGroup) {
+        toggleDrawer(.group(group))
+    }
+
+    private static func defaultToolColors() -> [DrawingTool: BrushColor] {
+        [
+            .pen: BrushColor.presets[0],         // 红色
+            .highlighter: BrushColor.presets[2], // 黄色
+            .laser: BrushColor.presets[0],       // 红色
+            .arrow: BrushColor.presets[0],       // 红色
+            .line: BrushColor.presets[0],        // 红色
+            .rectangle: BrushColor.presets[2],   // 黄色
+            .ellipse: BrushColor.presets[1],     // 橙色
+            .text: BrushColor.presets[3],        // 绿色
+            .stepBadge: BrushColor.presets[3],   // 绿色
+            .mosaic: BrushColor.presets[0],
+            .select: BrushColor.presets[4],
+            .eraser: BrushColor.presets[0]
+        ]
+    }
+
+    private static func loadInitialToolColors() -> [DrawingTool: BrushColor] {
+        var result = defaultToolColors()
+        guard let stored = UserDefaults.standard.dictionary(forKey: toolColorsDefaultsKey) as? [String: Int] else {
+            return result
+        }
+        for (rawTool, colorID) in stored {
+            guard let tool = DrawingTool(rawValue: rawTool),
+                  let preset = BrushColor.presets.first(where: { $0.id == colorID }) else {
+                continue
+            }
+            result[tool] = preset
+        }
+        return result
+    }
+
+    private func saveToolColors() {
+        var dict: [String: Int] = [:]
+        for (tool, color) in toolColors {
+            dict[tool.rawValue] = color.id
+        }
+        UserDefaults.standard.set(dict, forKey: Self.toolColorsDefaultsKey)
+    }
+
     func resolveStrokeColor() -> BrushColor {
-        if activeColor.isRainbow {
+        let current = activeColor
+        if current.isRainbow {
             rainbowIndex += 1
             return BrushColor.fromHue(index: rainbowIndex)
         }
-        return activeColor
+        return current
     }
 
     func selectColor(presetIndex: Int) {
         guard presetIndex >= 0 && presetIndex < BrushColor.presets.count else { return }
-        activeColor = BrushColor.presets[presetIndex]
+        toolColors[activeTool] = BrushColor.presets[presetIndex]
     }
 
     func adjustLineWidth(delta: CGFloat) {
@@ -119,7 +246,22 @@ final class AnnotationState: ObservableObject {
     func toggleAutoFade() {
         autoFadeEnabled.toggle()
         let secs = String(format: "%.1f", autoFadeDuration)
-        showToast(autoFadeEnabled ? "自动渐隐已开（新笔画 \(secs)s 后淡出）" : "自动渐隐已关（永久保留）")
+        if autoFadeEnabled {
+            var autoSwitched = false
+            if !activeTool.supportsAutoFade {
+                activateTool(.pen, enterDrawingMode: true)
+                autoSwitched = true
+            } else if !isDrawingMode {
+                setDrawingMode(true)
+            }
+            if autoSwitched {
+                showToast("自动渐隐已开 · 已切至画笔（\(secs)s 淡出）")
+            } else {
+                showToast("自动渐隐已开（新笔画 \(secs)s 后淡出）")
+            }
+        } else {
+            showToast("自动渐隐已关（永久保留）")
+        }
     }
 
     func toggleDrawer(_ drawer: ToolbarDrawer) {
@@ -147,6 +289,18 @@ final class AnnotationState: ObservableObject {
         }
         toastWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    func setToolbarCollapsed(_ collapsed: Bool) {
+        guard isToolbarCollapsed != collapsed else { return }
+        isToolbarCollapsed = collapsed
+        if collapsed {
+            activeDrawer = nil
+            onDrawerChanged?(nil)
+            statusToast = nil
+            onToastChanged?(nil)
+        }
+        onToolbarCollapsedChanged?(collapsed)
     }
 
     func setToolbarVisible(_ visible: Bool) {

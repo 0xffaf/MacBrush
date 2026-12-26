@@ -3,6 +3,8 @@
 轻量、纯原生的 **macOS 屏幕画笔、教鞭与实时演示标注工具**。  
 参考 Presentify / ScreenBrush / DemoPro / Shottr 打造，基于 **Swift 5.9+ / AppKit / SwiftUI / CoreGraphics / Carbon** 构建，**零第三方依赖**，纯离线运行。
 
+![MacBrush 产品概览](docs/preview.png)
+
 完整设计与快捷键规划见 [`DESIGN_AND_PLAN.md`](DESIGN_AND_PLAN.md)。
 
 ---

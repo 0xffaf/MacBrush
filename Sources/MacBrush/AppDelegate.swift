@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var annotationPanels: [AnnotationPanel] = []
     private var toolbarPanel: ToolbarPanel!
+    private var puckPanel: CollapsedPuckPanel!
     private var drawerPanel: DrawerPanel!
     private var toastPanel: ToastPanel!
     private var shortcutsHUDPanel: ShortcutsHUDPanel!
@@ -25,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var haloMenuItem: NSMenuItem!
     private var autoFadeMenuItem: NSMenuItem!
     private var toolbarMenuItem: NSMenuItem!
+    private var collapseMenuItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         wireStateCallbacks()
@@ -39,6 +41,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleOverlaysNeedReorder),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleOverlaysNeedReorder),
+            name: NSApplication.didUnhideNotification,
+            object: nil
+        )
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleOverlaysNeedReorder),
+            name: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil
+        )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleOverlaysNeedReorder),
+            name: NSWorkspace.screensDidWakeNotification,
+            object: nil
+        )
 
         // Start in Ghost/Passthrough mode with toolbar ready
         state.setDrawingMode(false)
@@ -50,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopDrawerDismissMonitors()
         hotKeyManager.unregisterAll()
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     // MARK: - Wiring
@@ -86,18 +114,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onToolbarVisibilityChanged = { [weak self] visible in
             guard let self else { return }
             if visible {
-                self.toolbarPanel.orderFrontRegardless()
+                if self.state.isToolbarCollapsed {
+                    let targetScreen = self.puckPanel.screen ?? self.toolbarPanel.screen ?? self.activeScreen()
+                    self.puckPanel.showNear(toolbarFrame: self.toolbarPanel.frame, on: targetScreen)
+                } else {
+                    self.toolbarPanel.orderFrontRegardless()
+                }
             } else {
                 self.drawerPanel.orderOut(nil)
                 self.toastPanel.orderOut(nil)
                 self.toolbarPanel.orderOut(nil)
+                self.puckPanel.orderOut(nil)
+            }
+            self.syncMenuStates()
+        }
+        state.onToolbarCollapsedChanged = { [weak self] collapsed in
+            guard let self else { return }
+            if collapsed {
+                self.drawerPanel.orderOut(nil)
+                self.toastPanel.orderOut(nil)
+                self.stopDrawerDismissMonitors()
+                self.toolbarPanel.orderOut(nil)
+                let targetScreen = self.toolbarPanel.screen ?? self.activeScreen()
+                self.puckPanel.showNear(toolbarFrame: self.toolbarPanel.frame, on: targetScreen)
+            } else {
+                self.puckPanel.orderOut(nil)
+                if self.state.showToolbar {
+                    self.toolbarPanel.orderFrontRegardless()
+                }
             }
             self.syncMenuStates()
         }
         state.onDrawerChanged = { [weak self] drawer in
             guard let self else { return }
             let targetScreen = self.toolbarPanel.screen ?? self.activeScreen()
-            self.drawerPanel.update(for: drawer, anchoredTo: self.toolbarPanel.frame, on: targetScreen)
+            let slotRect: CGRect? = {
+                if case .group(let group) = drawer {
+                    return self.toolbarPanel.slotFrame(for: group)
+                }
+                return nil
+            }()
+            self.drawerPanel.update(
+                for: drawer,
+                anchoredTo: self.toolbarPanel.frame,
+                slotRectInToolbar: slotRect,
+                on: targetScreen
+            )
             self.syncToastPosition()
             if drawer != nil {
                 self.startDrawerDismissMonitors()
@@ -133,7 +195,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Panels & Multi-Monitor
 
     private func rebuildAnnotationPanels() {
-        for panel in annotationPanels {
+        // Preserve drawings, undo, and redo history per display ID so display refreshes
+        // or sleep/wake events never wipe annotations off the screen.
+        var savedByScreenID: [CGDirectDisplayID: CanvasView.CanvasSnapshot] = [:]
+        var savedByIndex: [Int: CanvasView.CanvasSnapshot] = [:]
+        for (idx, panel) in annotationPanels.enumerated() {
+            let snap = panel.canvasView.exportSnapshotState()
+            if !snap.elements.isEmpty || !snap.undoStack.isEmpty || !snap.redoStack.isEmpty {
+                savedByIndex[idx] = snap
+                if let screenID = Self.displayID(for: panel.screen) {
+                    savedByScreenID[screenID] = snap
+                }
+            }
             panel.canvasView.invalidateTimers()
             panel.canvasView.onHistoryChanged = nil
             panel.canvasView.onRequestSaveThisCanvas = nil
@@ -142,7 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         annotationPanels.removeAll()
 
-        for screen in NSScreen.screens {
+        for (idx, screen) in NSScreen.screens.enumerated() {
             let panel = AnnotationPanel(screen: screen, state: state)
             panel.canvasView.onHistoryChanged = { [weak self] _, _ in
                 self?.syncHistoryState()
@@ -150,28 +223,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panel.canvasView.onRequestSaveThisCanvas = { [weak self] canvas in
                 self?.exportSnapshot(saveToFile: true, specificCanvas: canvas)
             }
+            if let screenID = Self.displayID(for: screen), let snap = savedByScreenID[screenID] {
+                panel.canvasView.restoreSnapshotState(snap)
+            } else if let snap = savedByIndex[idx] {
+                panel.canvasView.restoreSnapshotState(snap)
+            }
             panel.setDrawingActive(state.isDrawingMode)
             annotationPanels.append(panel)
         }
         syncHistoryState()
     }
 
+    private static func displayID(for screen: NSScreen?) -> CGDirectDisplayID? {
+        guard let num = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            return nil
+        }
+        return CGDirectDisplayID(num.uint32Value)
+    }
+
+    @objc private func handleOverlaysNeedReorder() {
+        for panel in annotationPanels {
+            panel.orderFrontRegardless()
+            panel.canvasView.needsDisplay = true
+        }
+        if state.showToolbar {
+            if state.isToolbarCollapsed {
+                puckPanel.orderFrontRegardless()
+            } else {
+                toolbarPanel.orderFrontRegardless()
+                if drawerPanel.isVisible {
+                    drawerPanel.orderFrontRegardless()
+                }
+            }
+        }
+    }
+
     private func setupFloatingPanels() {
         toolbarPanel = ToolbarPanel(state: state)
+        puckPanel = CollapsedPuckPanel(state: state) { [weak self] in
+            self?.state.setToolbarCollapsed(false)
+        }
         drawerPanel = DrawerPanel(state: state)
         toastPanel = ToastPanel()
 
         toolbarPanel.onMoved = { [weak self] in
             guard let self else { return }
             let targetScreen = self.toolbarPanel.screen ?? self.activeScreen()
-            self.drawerPanel.reposition(anchoredTo: self.toolbarPanel.frame, on: targetScreen)
+            let slotRect: CGRect? = {
+                if case .group(let group) = self.state.activeDrawer {
+                    return self.toolbarPanel.slotFrame(for: group)
+                }
+                return nil
+            }()
+            self.drawerPanel.reposition(
+                anchoredTo: self.toolbarPanel.frame,
+                slotRectInToolbar: slotRect,
+                on: targetScreen
+            )
             self.syncToastPosition()
         }
 
         if let screen = activeScreen() {
             toolbarPanel.positionAtBottomCenter(of: screen)
+            puckPanel.resetPosition(on: screen)
         }
         toolbarPanel.orderFrontRegardless()
+        puckPanel.orderOut(nil)
         drawerPanel.orderOut(nil)
         toastPanel.orderOut(nil)
 
@@ -190,6 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildAnnotationPanels()
         if let screen = activeScreen() {
             toolbarPanel.positionAtBottomCenter(of: screen)
+            puckPanel.resetPosition(on: screen)
             if state.showShortcutsHUD {
                 shortcutsHUDPanel.center(on: screen)
             }
@@ -361,6 +479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.drawerPanel.orderOut(nil)
                         self.toastPanel.orderOut(nil)
                         self.toolbarPanel.orderOut(nil)
+                        self.puckPanel.orderOut(nil)
                     }
                 },
                 didDismissModal: {
@@ -369,7 +488,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         panel.ignoresMouseEvents = !self.state.isDrawingMode
                     }
                     if toolbarWasVisible {
-                        self.toolbarPanel.orderFrontRegardless()
+                        if self.state.isToolbarCollapsed {
+                            self.puckPanel.orderFrontRegardless()
+                        } else {
+                            self.toolbarPanel.orderFrontRegardless()
+                        }
                     }
                 }
             )
@@ -402,6 +525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 drawerPanel.orderOut(nil)
                 toastPanel.orderOut(nil)
                 toolbarPanel.orderOut(nil)
+                puckPanel.orderOut(nil)
             }
 
             let alert = NSAlert()
@@ -421,7 +545,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 panel.ignoresMouseEvents = !state.isDrawingMode
             }
             if toolbarWasVisible {
-                toolbarPanel.orderFrontRegardless()
+                if state.isToolbarCollapsed {
+                    puckPanel.orderFrontRegardless()
+                } else {
+                    toolbarPanel.orderFrontRegardless()
+                }
             }
 
             let pickedIndex = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
@@ -524,6 +652,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toolbarMenuItem.target = self
         menu.addItem(toolbarMenuItem)
 
+        collapseMenuItem = NSMenuItem(title: "折叠成小浮球", action: #selector(menuToggleCollapse), keyEquivalent: "")
+        collapseMenuItem.target = self
+        menu.addItem(collapseMenuItem)
+
         let resetToolbarItem = NSMenuItem(title: "重置工具栏位置", action: #selector(menuResetToolbarPosition), keyEquivalent: "")
         resetToolbarItem.target = self
         menu.addItem(resetToolbarItem)
@@ -574,6 +706,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         haloMenuItem?.state = state.isCursorHaloEnabled ? .on : .off
         autoFadeMenuItem?.state = state.autoFadeEnabled ? .on : .off
         toolbarMenuItem?.state = state.showToolbar ? .on : .off
+        collapseMenuItem?.state = state.isToolbarCollapsed ? .on : .off
+        collapseMenuItem?.title = state.isToolbarCollapsed ? "展开工具栏" : "折叠成小浮球"
     }
 
     // MARK: - Menu Actions
@@ -609,11 +743,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.setToolbarVisible(!state.showToolbar)
     }
 
+    @objc private func menuToggleCollapse() {
+        state.setToolbarCollapsed(!state.isToolbarCollapsed)
+    }
+
     @objc private func menuResetToolbarPosition() {
         state.closeDrawer()
+        state.setToolbarCollapsed(false)
         state.setToolbarVisible(true)
         if let screen = activeScreen() {
             toolbarPanel.positionAtBottomCenter(of: screen)
+            puckPanel.resetPosition(on: screen)
         }
     }
 

@@ -180,7 +180,6 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         elements.removeAll()
         activeElement = nil
         selectedElementID = nil
-        state.nextStepNumber = 1
         clickRipples.removeAll()
         stopAnimationTimerIfIdle()
         needsDisplay = true
@@ -196,6 +195,27 @@ final class CanvasView: NSView, NSTextFieldDelegate {
 
     func hasElements() -> Bool {
         !elements.isEmpty
+    }
+
+    struct CanvasSnapshot {
+        let elements: [AnnotationElement]
+        let undoStack: [[AnnotationElement]]
+        let redoStack: [[AnnotationElement]]
+    }
+
+    func exportSnapshotState() -> CanvasSnapshot {
+        CanvasSnapshot(elements: elements, undoStack: undoStack, redoStack: redoStack)
+    }
+
+    func restoreSnapshotState(_ snapshot: CanvasSnapshot) {
+        elements = snapshot.elements
+        undoStack = snapshot.undoStack
+        redoStack = snapshot.redoStack
+        if elements.contains(where: { $0.fadeDuration != nil }) {
+            ensureAnimationTimer()
+        }
+        notifyHistoryChanged()
+        needsDisplay = true
     }
 
     var canUndo: Bool { !undoStack.isEmpty }
@@ -226,6 +246,17 @@ final class CanvasView: NSView, NSTextFieldDelegate {
 
     func commitPendingInlineText() {
         commitInlineTextIfNeeded()
+    }
+
+    private func nextStepNumber(for color: BrushColor) -> Int {
+        let maxExisting = elements.compactMap { element -> Int? in
+            guard case .stepBadge(_, let number) = element.kind,
+                  element.color.id == color.id else {
+                return nil
+            }
+            return number
+        }.max() ?? 0
+        return maxExisting + 1
     }
 
     // MARK: - Mouse Events
@@ -353,15 +384,16 @@ final class CanvasView: NSView, NSTextFieldDelegate {
             if fadeTime == nil {
                 pushUndoSnapshot()
             }
+            let badgeColor = state.resolveStrokeColor()
+            let badgeNumber = nextStepNumber(for: badgeColor)
             let badge = AnnotationElement(
-                kind: .stepBadge(center: point, number: state.nextStepNumber),
-                color: state.resolveStrokeColor(),
+                kind: .stepBadge(center: point, number: badgeNumber),
+                color: badgeColor,
                 lineWidth: state.lineWidth,
                 createdAt: now,
                 fadeDuration: fadeTime
             )
             elements.append(badge)
-            state.nextStepNumber += 1
             if fadeTime != nil { ensureAnimationTimer() }
 
         case .mosaic:

@@ -1,6 +1,42 @@
 import AppKit
 import SwiftUI
 
+enum ToolGroup: String, CaseIterable, Identifiable {
+    case stroke
+    case shape
+    case annotation
+    case erase
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .stroke: return "画笔组"
+        case .shape: return "图形组"
+        case .annotation: return "标注组"
+        case .erase: return "消除组"
+        }
+    }
+
+    var defaultTool: DrawingTool {
+        switch self {
+        case .stroke: return .pen
+        case .shape: return .arrow
+        case .annotation: return .text
+        case .erase: return .eraser
+        }
+    }
+
+    var tools: [DrawingTool] {
+        switch self {
+        case .stroke: return [.pen, .highlighter, .laser]
+        case .shape: return [.arrow, .rectangle, .ellipse, .line]
+        case .annotation: return [.text, .stepBadge]
+        case .erase: return [.eraser]
+        }
+    }
+}
+
 enum DrawingTool: String, CaseIterable, Identifiable {
     case pen
     case highlighter
@@ -34,12 +70,31 @@ enum DrawingTool: String, CaseIterable, Identifiable {
         }
     }
 
+    var group: ToolGroup? {
+        switch self {
+        case .pen, .highlighter, .laser: return .stroke
+        case .arrow, .rectangle, .ellipse, .line: return .shape
+        case .text, .stepBadge: return .annotation
+        case .eraser: return .erase
+        case .mosaic, .select: return nil
+        }
+    }
+
+    var supportsAutoFade: Bool {
+        switch self {
+        case .pen, .highlighter, .arrow, .line, .rectangle, .ellipse, .text, .stepBadge:
+            return true
+        case .laser, .mosaic, .select, .eraser:
+            return false
+        }
+    }
+
     static let primaryTools: [DrawingTool] = [
-        .pen, .highlighter, .laser, .arrow, .rectangle, .stepBadge, .eraser
+        .pen, .highlighter, .laser, .arrow, .rectangle, .text, .stepBadge, .eraser
     ]
 
     static let extraTools: [DrawingTool] = [
-        .ellipse, .line, .text, .mosaic, .select
+        .mosaic, .select
     ]
 
     var systemImage: String {
